@@ -46,7 +46,7 @@ inline StartupResult playStartupMovie(SDL_Window*,SDL_Renderer* renderer,const s
 //40c1c0 native slots. Slot5 end.avi is absent from the supplied files.
 //Slot8 retains the supplied promotional clip; normal playable exit does not call it.
 inline const char* mediaMovieName(int id){static const char* clips[]={nullptr,"intro","dragon","heli","saucer","end","dmaman","inter","exit"};return id>=1&&id<=8?clips[id]:nullptr;}
-inline std::filesystem::path enhancedMoviePath(const std::filesystem::path& home,int id){const auto* name=mediaMovieName(id);if(!name)throw std::runtime_error("Unavailable original movie slot");return home.parent_path()/"game/media-enhanced/real-esrgan-1280x960"/(std::string(name)+".mp4");}
+inline std::filesystem::path enhancedMoviePath(const std::filesystem::path& home,int id){const auto* name=mediaMovieName(id);if(!name)throw std::runtime_error("Unavailable original movie slot");return home/"game/media-enhanced/real-esrgan-1280x960"/(std::string(name)+".mp4");}
 // Interplay's supplied clip has17 black source rows at each edge of its240px
 // canvas. Trim those only for this requested fullscreen opening presentation.
 inline SDL_FRect openingMovieSource(int width,int height,int outputWidth,int outputHeight){
@@ -79,4 +79,16 @@ inline StartupResult playEnhancedMovie(SDL_Window*,SDL_Renderer* renderer,const 
  }return StartupResult::Finished;
 }
 inline StartupResult playMediaMovie(SDL_Window* window,SDL_Renderer* renderer,const std::filesystem::path& home,int id,int volume,const std::function<bool(const SDL_Event&)>& event={}){const auto path=enhancedMoviePath(home,id);if(!std::filesystem::is_regular_file(path)){std::cerr<<"Movie unavailable: "<<path.filename().string()<<'\n';return StartupResult::Finished;}return playEnhancedMovie(window,renderer,path,volume,event);}
-inline StartupResult playStartup(SDL_Window* window,SDL_Renderer* renderer,const std::filesystem::path& home,int volume,const std::function<bool(const SDL_Event&)>& displayEvent={},const std::function<void()>& backgroundTick={}){StartupGamepads gamepads;for(int id:{7,6,1}){const auto result=playEnhancedMovie(window,renderer,enhancedMoviePath(home,id),volume,displayEvent,&gamepads,id==7,backgroundTick);if(result!=StartupResult::Finished)return result;}return StartupResult::Finished;}
+inline StartupResult playStartup(SDL_Window* window,SDL_Renderer* renderer,const std::filesystem::path& home,int volume,const std::function<bool(const SDL_Event&)>& displayEvent={},const std::function<void()>& backgroundTick={}){StartupGamepads gamepads;for(int id:{7,6,1}){
+#if defined(_WIN32)
+ const auto result=playEnhancedMovie(window,renderer,enhancedMoviePath(home,id),volume,displayEvent,&gamepads,id==7,backgroundTick);
+#else
+ // Without the Media Foundation backend, fall back to the prepared cache clips
+ // (TNMV RGB24/PCM) and skip slots that have neither decoder nor cache.
+ StartupResult result=StartupResult::Finished;
+ try{result=playEnhancedMovie(window,renderer,enhancedMoviePath(home,id),volume,displayEvent,&gamepads,id==7,backgroundTick);}
+ catch(const std::runtime_error& error){std::cerr<<"Enhanced movie unavailable: "<<error.what()<<'\n';
+  const auto* name=mediaMovieName(id);if(name){const auto clip=home/"bin/world-assets/startup"/(std::string(name)+".bin");if(std::filesystem::is_regular_file(clip))result=playStartupMovie(window,renderer,clip,volume,displayEvent,&gamepads);}
+ }
+#endif
+ if(result!=StartupResult::Finished)return result;}return StartupResult::Finished;}

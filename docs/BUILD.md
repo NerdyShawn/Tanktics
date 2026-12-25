@@ -123,6 +123,74 @@ Replace `D:\Projects\Tanktics` with the prepared runtime project. The Android bu
 
 The output is `android/app/build/outputs/apk/debug/app-debug.apk`. Use a full build for a new device; `-UpdateOnly` requires an existing installation with matching runtime data. Signing certificates must match when updating an existing app. On mobile, gesture instructions are available at **Controls > Help** from the main or pause menu.
 
+## Linux: build from source
+
+Tested on two distros rather than one: **Nobara 44** (gcc 16.2.1, cmake 4.4.3, ffmpeg 8.1.3, SDL 3.4.20
+from the system `/lib64`) and **Ubuntu 24.04.5** (gcc 13.3.0, cmake 3.28.3, ffmpeg 6.1.1, SDL 3.4.20
+built from source). Both produce a playable game with LAN co-op enabled.
+
+```bash
+g++ -std=c++20 -O2 -DTANKTICS_COOP_LAN -DTANKTICS_WORLD_LIBRARY \
+    -I native-prototype -I <SDL include> -I <enet include> \
+    native-prototype/main.cpp native-prototype/world-preview.cpp \
+    -o bin/tanktics-lan -L <enet> -lenet -Wl,-rpath,<SDL lib> -l:libSDL3.so.0
+```
+
+`-DTANKTICS_WORLD_LIBRARY` compiles `world-preview.cpp` as a library translation unit; its own `main()`
+is guarded out by `#ifndef TANKTICS_WORLD_LIBRARY`. Without the define the link fails with duplicate
+`main`, and compiling it alone instead leaves the frontend's symbols undefined. ENet is pinned to v1.3.18.
+
+Traps that cost a session each to rediscover:
+
+- **`-O2` matters.** One viewport-exactness gate behaves differently without an optimisation level; pin
+  the level in the command above rather than trimming it.
+- **Ubuntu needs `libasound2-dev`.** Without it CMake prints `Could NOT find ALSA` and configures **no
+  audio backend**, so `Init(audio)` fails and startup is fatal. `SDL_DEPS_SHARED=ON` overrides
+  `SDL_ALSA_SHARED=OFF`, so both have to be turned off when the shared module is not installed.
+- **A Fedora-built `libSDL3.so.0` requires `GLIBC_2.43`;** an Ubuntu 24.04 box (glibc 2.39) must rebuild
+  SDL from source rather than copy the library across.
+- **Enhanced movies need a decoder.** The Windows MediaFoundation reader is replaced by an ffmpeg
+  subprocess decoder (`-f rawvideo -pix_fmt bgra`, audio `-vn -f s16le -`). When no decoder is present
+  the build falls back to the prepared cache clips instead of failing at startup.
+
+### Launch shape
+
+Asset roots are derived from the executable path, so relative and absolute launches resolve identically
+after the canonicalisation fix in `main.cpp`. A desktop launcher can therefore use an absolute path:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=Tanktics (native port)
+Exec=/abs/path/to/bin/tanktics-lan
+Icon=/abs/path/to/tanktics-icon.png
+```
+
+### Multi-monitor desktops
+
+Borderless desktop fullscreen spans the union of every display, so a two-panel desktop shows only a
+slice of the frame per monitor. When SDL reports several displays the game prefers an exclusive mode
+sized to the window's panel; when the desktop fuses monitors into one X screen (SDL reports one display
+with zero exclusive modes), state the panel explicitly in the settings file:
+
+```ini
+[DISPLAY]
+PANEL=1920x1200+1920+0
+PANELFILL=1
+```
+
+`PANEL` is `WxH+X+Y` in desktop coordinates and `PANELFILL=1` sizes the window to exactly that panel
+with the canvas letterboxed inside it; without it the frame is aspect-fit and centred inside the panel.
+The equivalent environment variables (`TANKTICS_PANEL`, `TANKTICS_PANEL_FILL`) override the settings
+file for testing. Wayland rejects window placement outright, so on Wayland fill mode can size to a
+panel but cannot move to one.
+
+### LAN co-op
+
+Two machines on one network host and join each other through the shipped lobby discovery path; the
+joining side can also name the peer directly with `TANKTICS_COOP_LAN_PEER=<dotted-quad>[:port]`, which
+refuses malformed shapes rather than reading as an empty lobby.
+
 ## Troubleshooting
 
 - **Unsupported original file:** compare the hashes above. Other editions are not automatically compatible

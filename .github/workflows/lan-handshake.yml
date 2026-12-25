@@ -1,0 +1,30 @@
+name: lan-handshake
+# Deterministic LAN co-op test: two instances of the LAN binary on one machine
+# talk over 127.0.1 through CoopLanSession. The host runs longer than the guest
+# so its shutdown cannot be mistaken for a teardown. Exit 5 means the link tore.
+on:
+  pull_request:
+    branches: ['linux-port']
+  workflow_dispatch:
+
+jobs:
+  handshake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the session traffic probe
+        run: |
+          g++ -std=c++20 -O2 -DTANKTICS_COOP_LAN -DTANKTICS_COOP_TRACE \
+              -I native-prototype -I native-prototype/deps/enet/src/include \
+              native-prototype/session_traffic_probe.cpp \
+              -o /tmp/session_traffic_probe -L native-prototype/deps/enet -lenet
+      - name: Shipped cadence holds for the whole window
+        run: |
+          /tmp/session_traffic_probe --host  --bytes 65536 --every 500 --seconds 46 &
+          sleep 1
+          TANKTICS_COOP_LAN_PEER=127.0.1 /tmp/session_traffic_probe --guest --bytes 65536 --every 500 --seconds 40
+      - name: Aggressive cadence holds too (800 snapshots per side)
+        run: |
+          /tmp/session_traffic_probe --host  --bytes 262144 --every 50 --seconds 46 &
+          sleep 1
+          TANKTICS_COOP_LAN_PEER=127.0.1 /tmp/session_traffic_probe --guest --bytes 262144 --every 50 --seconds 40

@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include <string>
+#include <climits>
 
 // Optional presentation layer. Coverage comes from terrain writes, never color keys.
 struct WorldSky {

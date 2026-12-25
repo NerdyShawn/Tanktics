@@ -12,6 +12,7 @@
 #include <string>
 #include <functional>
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <stdexcept>
 #include <iostream>
@@ -51,7 +52,7 @@ inline void tankticsInputModeTests(){const bool saved=tankticsControllerLastInpu
 // Window dimensions follow the chosen gameplay aspect; rendering keeps its
 // original pixel proportions, including the640x480 frontend in fullscreen.
 struct GameplayWindow {
- inline static SDL_WindowID owner=0;inline static int windowedHeight=0;
+ inline static SDL_WindowID owner=0;inline static int windowedHeight=0;inline static bool panelPinned=false;
  static bool fullscreenKey(const SDL_Event& e){return e.type==SDL_EVENT_KEY_DOWN&&!e.key.repeat&&(e.key.key==SDLK_F11||((e.key.key==SDLK_RETURN||e.key.key==SDLK_KP_ENTER)&&(e.key.mod&SDL_KMOD_ALT)));}
  static void fit(SDL_Window* window,bool wide,int format=0,int restoredHeight=0){
 #ifndef __ANDROID__
@@ -63,9 +64,65 @@ struct GameplayWindow {
   width=int(std::lround(height*ratio));if(!SDL_SetWindowSize(window,width,height)||!SDL_SyncWindow(window))throw std::runtime_error(SDL_GetError());owner=SDL_GetWindowID(window);windowedHeight=height;
 #endif
  }
+#ifndef __ANDROID__
+ // Borderless desktop fullscreen spans the union of every display, so a
+ // multi-monitor desktop shows only a slice of the frame on each panel. When
+ // more than one display exists, resolve the panel this window sits on and
+ // prefer an exclusive mode sized to it; without one, size and position the
+ // window to that panel so the whole frame stays on a single screen.
+ static bool envPanel(SDL_Rect& out){
+  // TANKTICS_PANEL="WxH+X+Y" names one physical panel. X11 setups that fuse
+  // every monitor into a single X screen report one display to SDL, so the
+  // per-panel confinement above cannot infer the panels; the operator states
+  // which rect is usable instead.
+  const char* spec=SDL_getenv("TANKTICS_PANEL");if(!spec)return false;
+  int vals[4]={0,0,0,0},slot=0,seen=0;
+  for(const char* p=spec;*p;++p){const char c=*p;
+    if(c>='0'&&c<='9'){vals[slot]=vals[slot]*10+(c-'0');++seen;continue;}
+    if(c=='x'||c=='X'||c=='+'||c==','){if(!seen)return false;++slot;seen=0;continue;}
+    return false;}
+  if(slot!=3||!seen||vals[0]<64||vals[1]<64)return false;
+  out.w=vals[0];out.h=vals[1];out.x=vals[2];out.y=vals[3];return true;
+ }
+ static bool panelFillRequested(){const char* v=SDL_getenv("TANKTICS_PANEL_FILL");return v&&v[0]=='1';}
+ static void clampToPanel(SDL_Window* window,const SDL_Rect& panel){
+  // Fill mode takes the whole panel: the window becomes the panel rect and the
+  // game's own aspect option (16:9/16:10/21:9) letterboxes the canvas inside it.
+  // Fit mode keeps the shipped aspect and centres inside the panel instead.
+  if(panelFillRequested()){if(!SDL_SetWindowSize(window,panel.w,panel.h))return;if(SDL_SetWindowPosition(window,panel.x,panel.y))SDL_SyncWindow(window);SDL_SetWindowBordered(window,false);SDL_SyncWindow(window);return;}
+  int width=0,height=0;if(!SDL_GetWindowSize(window,&width,&height))return;
+  if(width>panel.w){height=int((long long)height*panel.w/width);width=panel.w;}
+  if(height>panel.h){width=int((long long)width*panel.h/height);height=panel.h;}
+  if(!SDL_SetWindowSize(window,width,height))return;
+  const int padX=panel.w>width?(panel.w-width)/2:0,padY=panel.h>height?(panel.h-height)/2:0;
+  if(SDL_SetWindowPosition(window,panel.x+padX,panel.y+padY))SDL_SyncWindow(window);
+ }
+
+ static int confineToDisplayPanel(SDL_Window* window){
+  // 0 keeps the shipped desktop-fullscreen path, 1 means an exclusive mode sized
+  // to this panel was applied (fullscreen stays per-panel), 2 means the caller
+  // must stay windowed so fit() can keep the frame inside this panel.
+  int displaysCount=0;const auto displays=SDL_GetDisplays(&displaysCount);if(displaysCount<2)return 0;
+  const auto display=SDL_GetDisplayForWindow(window);if(display<=0)return 0;
+  SDL_Rect bounds{};if(!SDL_GetDisplayBounds(display,&bounds)||!bounds.w||!bounds.h)return 0;
+  int modesCount=0;const auto modes=SDL_GetFullscreenDisplayModes(display,&modesCount);
+  const SDL_DisplayMode* chosen=nullptr;
+  if(modes){for(int i=0;modes[i];++i){const auto* m=modes[i];if(m&&m->w==bounds.w&&m->h==bounds.h){chosen=m;break;}}}
+  if(chosen&&SDL_SetWindowFullscreenMode(window,chosen)&&SDL_SyncWindow(window))return 1;
+  return 2;
+ }
+ static void centerOnPanel(SDL_Window* window){
+  const auto display=SDL_GetDisplayForWindow(window);if(display<=0)return;
+  SDL_Rect bounds{};if(!SDL_GetDisplayBounds(display,&bounds)||!bounds.w||!bounds.h)return;
+  int width=0,height=0;if(!SDL_GetWindowSize(window,&width,&height))return;
+  const int padX=bounds.w>width?(bounds.w-width)/2:0,padY=bounds.h>height?(bounds.h-height)/2:0;
+  if(SDL_SetWindowPosition(window,bounds.x+padX,bounds.y+padY))SDL_SyncWindow(window);
+ }
+#endif
+
  static void apply(SDL_Window* window,bool fullscreen,bool wide,int format=0){
   const bool wasFullscreen=(SDL_GetWindowFlags(window)&SDL_WINDOW_FULLSCREEN)!=0;const auto id=SDL_GetWindowID(window);int restore=wasFullscreen&&!fullscreen&&owner==id?windowedHeight:0;if(!wasFullscreen&&fullscreen){int width=0;owner=id;if(!SDL_GetWindowSize(window,&width,&windowedHeight))throw std::runtime_error(SDL_GetError());}
-  if(!SDL_SetWindowFullscreen(window,fullscreen)||!SDL_SyncWindow(window))throw std::runtime_error(SDL_GetError());fit(window,wide,format,restore);
+  SDL_Rect pinned{};const bool pin=fullscreen&&envPanel(pinned);const int panelMode=(fullscreen&&!wasFullscreen&&!pin)?confineToDisplayPanel(window):0;if(!pin&&panelMode!=2){if(!SDL_SetWindowFullscreen(window,fullscreen)||!SDL_SyncWindow(window))throw std::runtime_error(SDL_GetError());}fit(window,wide,format,restore);panelPinned=false;if(panelMode==2){panelPinned=true;centerOnPanel(window);}if(pin){panelPinned=true;clampToPanel(window,pinned);}
  }
 };
 

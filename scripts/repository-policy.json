@@ -340,6 +340,14 @@
     "scripts/test-native-palette-row.cpp",
     "scripts/test-water-recording.cpp",
     "native-prototype/world-water-reuse.h",
-    "scripts/test-water-reuse.cpp"
+    "scripts/test-water-reuse.cpp",
+    "native-prototype/peer_probe.cpp",
+    "native-prototype/enet_probe.cpp",
+    "native-prototype/lobby_probe.cpp",
+    "native-prototype/session_probe.cpp",
+    "native-prototype/session_traffic_probe.cpp",
+    ".github/workflows/linux-build.yml",
+    ".github/workflows/lan-handshake.yml",
+    ".github/workflows/unit.yml"
   ]
 }

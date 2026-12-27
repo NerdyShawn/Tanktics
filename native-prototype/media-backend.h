@@ -2,11 +2,13 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(_WIN32)
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <propvarutil.h>
+#endif
 #include <SDL3/SDL.h>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <atomic>
 
+#if defined(_WIN32)
 // Host-owned media backend. Native event selection is separate from decoding.
 // Windows Media Foundation decodes the user's enhanced H264/AAC files directly;
 // no generated multi-gigabyte RGB caches or external player process is needed.
@@ -41,6 +44,91 @@ struct EnhancedMovie {
  bool next(){while(!ended){MediaPtr<IMFSample> sample;DWORD flags=0;mediaRequire(reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM,0,nullptr,&flags,&timestamp,sample.put()),"Decode movie frame");if(flags&MF_SOURCE_READERF_ERROR)throw std::runtime_error("Movie video stream failed");if(flags&MF_SOURCE_READERF_ENDOFSTREAM){ended=true;return false;}if(!sample.value)continue;MediaPtr<IMFMediaBuffer> buffer;mediaRequire(sample->ConvertToContiguousBuffer(buffer.put()),"Read decoded movie pixels");MediaPtr<IMF2DBuffer> twoD;pixels.resize(size_t(width)*height*4);if(SUCCEEDED(buffer->QueryInterface(IID_IMF2DBuffer,reinterpret_cast<void**>(twoD.put())))){BYTE* bytes=nullptr;LONG stride=0;mediaRequire(twoD->Lock2D(&bytes,&stride),"Lock movie pixels");for(uint32_t y=0;y<height;y++)std::memcpy(pixels.data()+size_t(y)*width*4,bytes+ptrdiff_t(y)*stride,size_t(width)*4);twoD->Unlock2D();}else{BYTE* bytes=nullptr;DWORD length=0;mediaRequire(buffer->Lock(&bytes,nullptr,&length),"Lock packed movie pixels");if(length<pixels.size()){buffer->Unlock();throw std::runtime_error("Truncated decoded movie frame");}std::memcpy(pixels.data(),bytes,pixels.size());buffer->Unlock();}return true;}return false;}
  std::vector<uint8_t> audio(const std::filesystem::path& path){MediaPtr<IMFSourceReader> sound;openReader(path,sound,false);MediaPtr<IMFMediaType> type;mediaRequire(sound->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,type.put()),"Read decoded PCM format");audioRate=MFGetAttributeUINT32(type.value,MF_MT_AUDIO_SAMPLES_PER_SECOND,0);audioChannels=MFGetAttributeUINT32(type.value,MF_MT_AUDIO_NUM_CHANNELS,0);if(audioRate<4000||audioRate>96000||audioChannels<1||audioChannels>2||MFGetAttributeUINT32(type.value,MF_MT_AUDIO_BITS_PER_SAMPLE,0)!=16)throw std::runtime_error("Unsupported decoded movie PCM format");std::vector<uint8_t> pcm;for(;;){MediaPtr<IMFSample> sample;DWORD flags=0;LONGLONG at=0;mediaRequire(sound->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM,0,nullptr,&flags,&at,sample.put()),"Decode movie audio");if(flags&MF_SOURCE_READERF_ERROR)throw std::runtime_error("Movie audio stream failed");if(sample.value){MediaPtr<IMFMediaBuffer> buffer;mediaRequire(sample->ConvertToContiguousBuffer(buffer.put()),"Read movie PCM");BYTE* bytes=nullptr;DWORD length=0;mediaRequire(buffer->Lock(&bytes,nullptr,&length),"Lock movie audio");if(length>64*1024*1024-pcm.size()){buffer->Unlock();throw std::runtime_error("Movie audio exceeds limit");}pcm.insert(pcm.end(),bytes,bytes+length);buffer->Unlock();}if(flags&MF_SOURCE_READERF_ENDOFSTREAM)break;}if(pcm.empty()||pcm.size()%(2*audioChannels))throw std::runtime_error("Missing or malformed movie audio");return pcm;}
 };
+#elif defined(TANKTICS_NO_FFMPEG_MOVIES)
+// Bisection switch only: rebuild with this define to get the pre-port stub.
+using LONGLONG=long long; // Media Foundation's 100-nanosecond clock type, defined by mfapi.h on Windows
+struct EnhancedMovie {
+ uint32_t width=0,height=0,audioRate=0,audioChannels=0;LONGLONG duration=0,timestamp=0;bool ended=true;
+ std::vector<uint8_t> pixels;
+ explicit EnhancedMovie(const std::filesystem::path&){throw std::runtime_error("Enhanced movie decoder unavailable on this platform");}
+ bool next(){return false;}
+ std::vector<uint8_t> audio(const std::filesystem::path&){return {};}
+};
+#else
+using LONGLONG=long long; // Media Foundation's 100-nanosecond clock type, defined by mfapi.h on Windows
+#include <unistd.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <cstdlib>
+#include <cmath>
+#include <vector>
+
+// POSIX media backend. One ffmpeg child process decodes the user's enhanced H264/AAC
+// files through the rawvideo muxer with -pix_fmt bgra, whose memory order matches the
+// XRGB8888 buffer the Windows Media Foundation path already feeds the renderer.
+inline std::string findHelper(const std::string& name){
+ if(name.find('/')!=std::string::npos)return name;
+ const char* trail=std::getenv("PATH");const std::string places=trail&&*trail?trail:"/usr/local/bin:/usr/bin:/bin";
+ for(size_t at=0;;){const auto cut=places.find(':',at);const auto dir=places.substr(at,cut==std::string::npos?std::string::npos:cut-at);
+  if(!dir.empty()){const auto candidate=dir+"/"+name;if(access(candidate.c_str(),X_OK)==0)return candidate;}
+  if(cut==std::string::npos)break;at=cut+1;}
+ return {};
+}
+// execve takes one NULL-terminated argument vector; execvp's varargs cannot carry a vector built at runtime.
+inline int spawnQuiet(const std::vector<std::string>& argv,int outFd){
+ const auto program=findHelper(argv[0]);if(program.empty())throw std::runtime_error("Media helper program not found");
+ std::vector<const char*> words;words.reserve(argv.size()+1);for(const auto& word:argv)words.push_back(word.c_str());words.push_back(nullptr);
+ const auto pid=fork();if(pid<0)throw std::runtime_error("Could not start media helper");
+ if(pid==0){dup2(outFd,1);const int sink=open("/dev/null",O_WRONLY);if(sink>=0)dup2(sink,2);execve(program.c_str(),const_cast<char**>(words.data()),nullptr);_exit(127);}
+ return pid;
+}
+inline std::vector<std::string> splitOn(const std::string& text,char sep){std::vector<std::string> parts;size_t at=0;for(;;){const auto cut=text.find(sep,at);parts.push_back(text.substr(at,cut==std::string::npos?std::string::npos:cut-at));if(cut==std::string::npos)break;at=cut+1;}return parts;}
+struct ChildPipe { // Helper child whose standard output is drained exactly once
+ int fd=-1;pid_t pid=-1;
+ void run(const std::vector<std::string>& argv){int descriptors[2];if(pipe(descriptors)<0)throw std::runtime_error("Could not open helper pipe");pid=spawnQuiet(argv,descriptors[1]);close(descriptors[1]);fd=descriptors[0];}
+ std::string drain(){std::string out;char buffer[8192];ssize_t step;while((step=::read(fd,buffer,sizeof buffer))>0)out.append(buffer,buffer+step);close(fd);fd=-1;int status=0;do{status=waitpid(pid,&status,0);}while(status>=0);pid=-1;return out;}
+ ~ChildPipe(){if(fd>=0)close(fd);if(pid>0){kill(pid,SIGKILL);int status=0;do{status=waitpid(pid,&status,0);}while(status>=0);}}
+};
+struct MovieReader { // Streaming video child kept alive across next() calls
+ int fd=-1;pid_t pid=-1;
+ void spawn(const std::filesystem::path& path){const auto p=path.string();int descriptors[2];if(pipe(descriptors)<0)throw std::runtime_error("Could not open movie pipe");pid=spawnQuiet({"ffmpeg","-loglevel","error","-i",p,"-f","rawvideo","-pix_fmt","bgra","-"},descriptors[1]);close(descriptors[1]);fd=descriptors[0];}
+ int readAll(void* destination,int wanted)const{int got=0;while(got<wanted){const auto step=::read(fd,(char*)destination+got,wanted-got);if(step<=0)return got;got+=int(step);}return got;}
+ ~MovieReader(){if(fd>=0)close(fd);if(pid>0){kill(pid,SIGKILL);int status=0;do{status=waitpid(pid,&status,0);}while(status>=0);}}
+};
+struct EnhancedMovie {
+ uint32_t width=0,height=0,audioRate=0,audioChannels=0;LONGLONG duration=0,timestamp=0,period=0;uint64_t index=0;bool ended=false;
+ std::vector<uint8_t> pixels;MovieReader reader;
+ explicit EnhancedMovie(const std::filesystem::path& path){
+  if(!std::filesystem::is_regular_file(path))throw std::runtime_error("Supplied movie is missing");
+  const auto p=path.string();
+  ChildPipe probe;probe.run({"ffprobe","-loglevel","error","-select_streams","v:0","-show_entries","stream=width,height,r_frame_rate,nb_frames:format=duration","-of","csv=p=0",p});
+  auto probeText=probe.drain();for(auto& byte:probeText)if(byte=='\n')byte=',';
+  auto fields=splitOn(probeText,',');
+  while(fields.size()>1&&fields.back().empty())fields.pop_back();
+  if(fields.size()<5)throw std::runtime_error("Invalid movie duration");
+  width=uint32_t(std::stoul(fields[0]));height=uint32_t(std::stoul(fields[1]));
+  const auto rate=splitOn(fields[2],'/');if(rate.size()==2)period=LONGLONG(1e7)*std::stoll(rate[1])/std::stoll(rate[0]);
+  duration=LONGLONG(std::llround(std::strtod(fields[4].c_str(),nullptr)*1e7));
+  if(duration<=0||period<=0||!width||width>4096||!height||height>2160)throw std::runtime_error("Unsupported enhanced movie dimensions");
+  pixels.resize(size_t(width)*height*4);
+  reader.spawn(path);
+ }
+ bool next(){if(ended)return false;
+  if(reader.readAll(pixels.data(),int(pixels.size()))!=int(pixels.size())){ended=true;return false;}
+  timestamp=LONGLONG(index)*period;++index;return true;}
+ std::vector<uint8_t> audio(const std::filesystem::path& path){
+  const auto p=path.string();
+  ChildPipe probe;probe.run({"ffprobe","-loglevel","error","-select_streams","a:0","-show_entries","stream=sample_rate,channels","-of","csv=p=0",p});
+  const auto fields=splitOn(probe.drain(),',');
+  audioRate=fields.size()>0?uint32_t(std::stoul(fields[0])):0;audioChannels=fields.size()>1?uint32_t(std::stoul(fields[1])):0;
+  if(audioRate<4000||audioRate>96000||audioChannels<1||audioChannels>2)throw std::runtime_error("Unsupported decoded movie PCM format");
+  ChildPipe stream;stream.run({"ffmpeg","-loglevel","error","-i",p,"-vn","-f","s16le","-"});
+  const auto raw=stream.drain();
+  if(raw.empty()||raw.size()%(2*audioChannels))throw std::runtime_error("Missing or malformed movie audio");
+  return std::vector<uint8_t>(raw.begin(),raw.end());}
+};
+#endif // platform movie decoder
 
 //406840/4065a0 use ZERO-BASED CD table indices,40e570 stores track(i+1).
 // Preserve physical disc numbering: logical1=track02, era game6=track07.

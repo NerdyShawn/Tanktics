@@ -1,5 +1,7 @@
 #pragma once
 #include <enet/enet.h>
+#include <fstream>
+#include <cstdio>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -89,6 +91,7 @@ public:
         epoch_ = epoch;
         content_ = content;
         state_ = State::Listening;
+        trace("listen");
         return true;
     }
 
@@ -105,6 +108,7 @@ public:
         content_ = content;
         state_ = State::Connecting;
         started_ = enet_time_get();
+        trace("connect");
         return true;
     }
 
@@ -152,6 +156,14 @@ public:
 
     static bool available(){return libraryReady();}
 
+    void trace(const char* site) const {
+#ifdef TANKTICS_COOP_TRACE
+        static const char* names[]={"Closed","Listening","Connecting","Handshake","Ready","Lost","Failed"};
+        std::ofstream out("session-trace.txt",std::ios::app);
+        if(!out)return;
+        out<<"t_ms="<<enet_time_get()<<" hosting="<<(hosting_?1:0)<<" state="<<((int)state_<7?names[(int)state_]:"?")<<" site="<<site<<" level="<<(int)level_<<" epoch="<<(unsigned long long)epoch_<<"\n";
+#endif
+    }
     State state() const { return state_; }
     uint8_t level() const { return level_; }
     uint64_t epoch() const { return epoch_; }
@@ -256,14 +268,17 @@ public:
                     lanPresentationMetadata_=event.data==PresentationConnectData;
                 }
                 if (event.peer != peer_) {
-                    enet_peer_disconnect_now(event.peer, 0);
+                    trace("foreign-peer");
+                enet_peer_disconnect_now(event.peer, 0);
                     continue;
                 }
                 state_ = State::Handshake;
                 started_ = enet_time_get();
+                trace("connected-event");
                 if (!hosting_ && !sendPacket(Hello, content_.data(), content_.size(), 0)) fail();
             } else if (event.type == ENET_EVENT_TYPE_DISCONNECT && event.peer == peer_) {
                 peer_ = nullptr;
+                trace("disconnect-event");
                 state_ = hosting_ ? State::Listening : State::Lost;
             } else if (event.type == ENET_EVENT_TYPE_RECEIVE) {
                 if (event.peer == peer_)
@@ -308,7 +323,7 @@ private:
             using Result=ConnectedPeer::Receive;
             const auto result=connected_->poll(packet);
             if(result==Result::Idle)break;
-            if(result==Result::Disconnected){connected_.reset();state_=State::Lost;return;}
+            if(result==Result::Disconnected){trace("link-lost");connected_.reset();state_=State::Lost;return;}
             if(result!=Result::Packet||packet.bytes.size()>Header+MaxSnapshot){fail();return;}
             using Lane=ConnectedPeer::Lane;
             switch(packet.lane){
@@ -534,6 +549,7 @@ private:
             } else { fail(); return; }
             resetSnapshotReferences();
             ++generation_;
+            trace("ready");
             state_ = State::Ready;
             return;
         }

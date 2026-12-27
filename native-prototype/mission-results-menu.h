@@ -1,5 +1,5 @@
 #pragma once
-inline NativeHighScoreStore Menu::highScoreStore()const{return {assetRoot.parent_path().parent_path()/"game/data/hstable",saveDirectory/"hstable"};}
+inline NativeHighScoreStore Menu::highScoreStore()const{return {assetRoot.parent_path()/"game/data/hstable",saveDirectory/"hstable"};}
 inline void Menu::beginResults(const NativeMissionResults& result){resultTally.reset();loadScreen(20);std::array<uint16_t,4> widths{};for(int n=0;n<4;++n)widths[n]=uint16_t(widget(287+n).d.w);resultTally=std::make_unique<NativeMissionResultTally>(result,widths);resultCells={};resultMeter=read(assetRoot/"statistics-meter.idx",108);resultProgressPending=true;}
 inline void Menu::beginTrialResults(const NativeMissionResults& result){resultTally.reset();resultProgressPending=true;highScores=highScoreStore().read(NativeHighScores::bank(selectedCampaign,selectedLevel));editingHighScore=highScores.insertTrial(result.gameScore,result.elapsedTicks);loadScreen(10);saveEdit.clear();editControllerHeld=false;prefillHighScoreName();if(editingHighScore>=0)help=campaignCreditsText(349);}
 inline void Menu::advanceResults(){if(screen!=20||!resultTally||resultTally->complete())return;resultTally->step([&](int row,uint8_t cell){resultCells[row][cell]=true;});if(resultTally->complete())focusFirstControllerOption();}

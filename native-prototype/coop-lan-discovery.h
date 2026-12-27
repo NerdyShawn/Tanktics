@@ -2,6 +2,8 @@
 #include "coop-lan-session.h"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -19,6 +21,7 @@ public:
     bool start(const CoopLanSession::ContentId& content,bool host,uint32_t bind=ENET_HOST_ANY){
         close();
         if(!CoopLanSession::available())return false;
+        if(!parsePeer())return false;
         socket_=enet_socket_create(ENET_SOCKET_TYPE_DATAGRAM);
         if(socket_==ENET_SOCKET_NULL)return false;
         const ENetAddress local{bind,uint16_t(host?Port:0)};
@@ -71,9 +74,11 @@ public:
             std::copy(Query.begin(),Query.end(),query.begin());
             std::copy(content_.begin(),content_.end(),query.begin()+Query.size());
             query.back()=1;
-            for(const ENetAddress endpoint:std::array<ENetAddress,2>{{{ENET_HOST_BROADCAST,Port},{ENET_HOST_TO_NET_32(0x7f000001),Port}}}){
-                send(endpoint,query,QuerySize);
-                send(endpoint,query);
+            std::array<ENetAddress,3> targets{{{ENET_HOST_BROADCAST,Port},{ENET_HOST_TO_NET_32(0x7f000001),Port},peer_}};
+            const size_t targetCount=peerSet_?size_t(3):size_t(2);
+            for(size_t index=0;index<targetCount;++index){
+                send(targets[index],query,QuerySize);
+                send(targets[index],query);
             }
             queried_=true;
             lastQuery_=now;
@@ -116,11 +121,55 @@ public:
     }
 
     const std::vector<Game>& games()const{return games_;}
+    bool peerRequested()const{return peerSet_;}
 
 private:
     static constexpr std::array<uint8_t,4> Query{'T','K','Q',CoopLanSession::ProtocolVersion},
                                         Reply{'T','K','A',CoopLanSession::ProtocolVersion};
     static constexpr size_t QuerySize=36;
+
+    // Optional explicit peer address so two machines that share a network but no
+    // broadcast path can still name each other: TANKTICS_COOP_LAN_PEER=<dotted-quad>[:port].
+    // A malformed value refuses the session outright rather than reading as an
+    // empty lobby, because "nobody out there" and "the address you gave me was
+    // garbage" must not collapse into the same answer.
+    bool parsePeer(){
+        peerSet_=false;
+        peer_={ENET_HOST_ANY,0};
+        const char* raw=std::getenv("TANKTICS_COOP_LAN_PEER");
+        if(raw==nullptr||*raw=='\0')return true;
+        std::string text(raw);
+        uint32_t port=Port;
+        const auto colon=text.find(':');
+        if(colon!=std::string::npos){
+            const std::string tail=text.substr(colon+1);
+            text=text.substr(0,colon);
+            if(tail.empty()||tail.size()>5)return failPeer();
+            uint32_t value=0;
+            for(const char digit:tail){
+                if(digit<'0'||digit>'9')return failPeer();
+                value=value*10u+uint32_t(digit-'0');
+                if(value>65535u)return failPeer();
+            }
+            if(value<1024u||value>65535u)return failPeer();
+            port=value;
+        }
+        if(text.empty())return failPeer();
+        if(enet_address_set_host_ip(&peer_,text.c_str())!=0)return failPeer();
+        if(peer_.host==0u||peer_.host==ENET_HOST_ANY||peer_.host==ENET_HOST_BROADCAST)return failPeer();
+        peer_.port=uint16_t(port);
+        peerSet_=true;
+        return true;
+    }
+
+    bool failPeer()const{
+        std::cerr<<"TANKTICS_COOP_LAN_PEER rejected: expected <dotted-quad>[:port], for example 10.0.0.7 or 10.0.0.7:37777"<<std::endl;
+        return false;
+    }
+
+    ENetAddress peer_{};
+    bool peerSet_=false;
+
     int read(ENetAddress& address,std::array<uint8_t,64>& packet){
         ENetBuffer buffer{};
         buffer.data=packet.data();buffer.dataLength=packet.size();
